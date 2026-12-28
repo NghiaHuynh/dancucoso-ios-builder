@@ -29,7 +29,7 @@ on:
 jobs:
   build-ios:
     name: Build DanCuCoSo iOS (.ipa)
-    runs-on: macos-14
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
