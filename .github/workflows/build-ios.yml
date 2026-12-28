@@ -1,0 +1,220 @@
+name: Build iOS App (.ipa)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign_mode:
+        description: "Chế độ ký iOS (signed: ký bằng chứng chỉ Apple Dev trong Secrets; unsigned: không ký)"
+        required: true
+        default: "signed"
+        type: choice
+        options:
+          - signed
+          - unsigned
+      export_method:
+        description: "Loại xuất .ipa khi chọn signed (ad-hoc: cài trực tiếp iPhone; app-store: TestFlight/Store)"
+        required: true
+        default: "ad-hoc"
+        type: choice
+        options:
+          - ad-hoc
+          - app-store
+          - development
+  push:
+    branches: [ main ]
+    paths:
+      - 'ios-app/**'
+      - '.github/workflows/build-ios.yml'
+
+jobs:
+  build-ios:
+    name: Build DanCuCoSo iOS (.ipa)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode & Swift
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate iOS AppIcon asset catalog from icon.png
+        run: |
+          ICON_SRC="src-tauri/icons/icon.png"
+          ICON_DIR="ios-app/Resources/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICON_DIR"
+          sips -z 1024 1024 "$ICON_SRC" --out "$ICON_DIR/AppIcon-1024.png"
+          cat > "ios-app/Resources/Assets.xcassets/Contents.json" <<'EOF'
+          {
+            "info": { "author": "xcode", "version": 1 }
+          }
+          EOF
+          cat > "$ICON_DIR/Contents.json" <<'EOF'
+          {
+            "images": [
+              {
+                "filename": "AppIcon-1024.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": { "author": "xcode", "version": 1 }
+          }
+          EOF
+
+      - name: Generate Xcode project via XcodeGen
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Determine effective signing mode
+        id: mode
+        env:
+          HAS_P12: ${{ secrets.IOS_P12_BASE64 != '' }}
+          HAS_PROFILE: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 != '' }}
+          HAS_TEAM: ${{ secrets.IOS_TEAM_ID != '' }}
+        run: |
+          REQ_MODE="${{ github.event.inputs.sign_mode || 'auto' }}"
+          if [ "$REQ_MODE" = "signed" ]; then
+            echo "mode=signed" >> "$GITHUB_OUTPUT"
+          elif [ "$REQ_MODE" = "unsigned" ]; then
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_P12" = "true" ] && [ "$HAS_PROFILE" = "true" ] && [ "$HAS_TEAM" = "true" ]; then
+            echo "mode=signed" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Unsigned .ipa
+        if: steps.mode.outputs.mode == 'unsigned'
+        working-directory: ios-app
+        run: |
+          xcodebuild \
+            -project DanCuCoSo.xcodeproj \
+            -scheme DanCuCoSo \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          mkdir -p build/Payload
+          cp -R build/Build/Products/Release-iphoneos/DanCuCoSo.app build/Payload/
+          cd build && zip -r -y ../DanCuCoSo-iOS-unsigned.ipa Payload
+          ls -lh ../DanCuCoSo-iOS-unsigned.ipa
+
+      - name: Import Apple Signing Certificate & Provisioning Profile
+        if: steps.mode.outputs.mode == 'signed'
+        id: sign_setup
+        env:
+          IOS_P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -z "$IOS_P12_BASE64" ] || [ -z "$IOS_PROVISION_PROFILE_BASE64" ] || [ -z "$IOS_TEAM_ID" ]; then
+            echo "❌ Thiếu GitHub Secrets! Cần đủ 4 biến: IOS_P12_BASE64, IOS_P12_PASSWORD, IOS_PROVISION_PROFILE_BASE64, IOS_TEAM_ID."
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          echo "$IOS_P12_BASE64" | tr -d '\n\r ' | base64 --decode > "$CERT_PATH"
+          security import "$CERT_PATH" -P "$IOS_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$SIGN_IDENTITY" ]; then
+            echo "❌ Không tìm thấy chứng chỉ ký hợp lệ trong file .p12."
+            exit 1
+          fi
+          echo "Using identity: $SIGN_IDENTITY"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          echo "$IOS_PROVISION_PROFILE_BASE64" | tr -d '\n\r ' | base64 --decode > "$PROFILE_PATH"
+          PROFILE_PLIST="$RUNNER_TEMP/profile.plist"
+          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PROFILE_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PROFILE_PLIST")
+          cp "$PROFILE_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$PROFILE_UUID.mobileprovision"
+
+          echo "identity=$SIGN_IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "profile_uuid=$PROFILE_UUID" >> "$GITHUB_OUTPUT"
+          echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Archive & Export Signed .ipa
+        if: steps.mode.outputs.mode == 'signed'
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          EXPORT_METHOD: ${{ github.event.inputs.export_method || 'ad-hoc' }}
+        working-directory: ios-app
+        run: |
+          xcodebuild archive \
+            -project DanCuCoSo.xcodeproj \
+            -scheme DanCuCoSo \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/DanCuCoSo.xcarchive \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
+            CODE_SIGN_IDENTITY="${{ steps.sign_setup.outputs.identity }}" \
+            PROVISIONING_PROFILE_SPECIFIER="${{ steps.sign_setup.outputs.profile_uuid }}"
+
+          cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${IOS_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>${{ steps.sign_setup.outputs.identity }}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>vn.daiphuoc.dancucoso</key>
+              <string>${{ steps.sign_setup.outputs.profile_uuid }}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath build/DanCuCoSo.xcarchive \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -exportPath build/export
+
+          mv build/export/*.ipa DanCuCoSo-iOS-signed.ipa
+          ls -lh DanCuCoSo-iOS-signed.ipa
+
+      - name: Clean up temporary keychain & certificates
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision" "$RUNNER_TEMP/profile.plist"
+
+      - name: Upload iOS .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DanCuCoSo-iOS-${{ steps.mode.outputs.mode }}-IPA
+          path: ios-app/*.ipa
+          if-no-files-found: error
+          retention-days: 30
